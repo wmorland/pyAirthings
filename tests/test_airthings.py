@@ -117,6 +117,7 @@ class FakeCloud:
                 }
             )
         assert query["unit"] == ["metric"]
+        assert "_" in query
         if account_id in self.forbidden_sensors:
             return MockResponse(status=403, reason="Forbidden")
         page = int(query["pageNumber"][0])
@@ -180,23 +181,29 @@ async def test_update_devices_returns_device_data() -> None:
     assert cloud.urls == [
         API_URL + "accounts?_=42",
         API_URL + "accounts/acc1/devices?_=42",
-        API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1",
+        API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1&_=42",
     ]
 
 
 @pytest.mark.asyncio
-async def test_update_devices_bypasses_cached_device_list_on_every_refresh(clock) -> None:
+async def test_update_devices_bypasses_cached_responses_on_every_request(clock) -> None:
     cloud = FakeCloud()
     airthings, _ = make_airthings(cloud)
 
-    with patch("airthings.time.time_ns", side_effect=[1, 2, 3, 4]):
+    with patch("airthings.time.time_ns", side_effect=range(1, 8)):
+        await airthings.update_devices()
         await airthings.update_devices()
         clock[0] += CACHE_TTL + 1
         await airthings.update_devices()
 
-    assert [url for url in cloud.urls if "/devices" in url] == [
+    assert cloud.urls == [
+        API_URL + "accounts?_=1",
         API_URL + "accounts/acc1/devices?_=2",
-        API_URL + "accounts/acc1/devices?_=4",
+        API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1&_=3",
+        API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1&_=4",
+        API_URL + "accounts?_=5",
+        API_URL + "accounts/acc1/devices?_=6",
+        API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1&_=7",
     ]
 
 
@@ -208,9 +215,10 @@ async def test_update_devices_reuses_cache_and_token(clock) -> None:
     await airthings.update_devices()
     cloud.urls.clear()
     clock[0] += CACHE_TTL
-    await airthings.update_devices()
+    with patch("airthings.time.time_ns", return_value=42):
+        await airthings.update_devices()
 
-    assert cloud.urls == [API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1"]
+    assert cloud.urls == [API_URL + "accounts/acc1/sensors?unit=metric&pageNumber=1&_=42"]
     assert websession.post.await_count == 1
 
 
