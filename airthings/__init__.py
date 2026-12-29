@@ -224,7 +224,7 @@ class Airthings:
         samples = {}
         for page in range(1, MAX_PAGES + 1):
             response = await self._request(
-                API_URL + f"accounts/{account_id}/sensors?unit=metric&pageNumber={page}"
+                API_URL + f"accounts/{account_id}/sensors?unit=metric&pageNumber={page}&_={time.time_ns()}"
             )
             json_data = await response.json()
             results = json_data.get("results") if isinstance(json_data, dict) else None
