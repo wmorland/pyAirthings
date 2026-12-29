@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import json
 import logging
 import time
+from urllib.parse import urlencode
 
 from aiohttp import ClientError
 
@@ -85,6 +86,22 @@ class AirthingsDevice:
 
 
 @dataclass
+class AirthingsSample:
+    """Values a device recorded at one time."""
+    time: datetime
+    sensors: dict[str, float | None]
+
+
+@dataclass
+class AirthingsSampleHistory:
+    """Samples a device recorded over a period, oldest first."""
+    samples: list[AirthingsSample]
+    units: dict[str, str]
+    start: datetime
+    end: datetime
+
+
+@dataclass
 class AirthingsRateLimit:
     """Hourly request limit of the API client, as last reported by the API."""
     limit: int
@@ -122,6 +139,35 @@ def _parse_int(value) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _format_timestamp(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_samples(json_data) -> list[AirthingsSample]:
+    data = json_data.get("data")
+    times = data.get("time") if isinstance(data, dict) else None
+    if not isinstance(times, list):
+        raise AirthingsError("Invalid samples response from Airthings")
+    columns = {}
+    for sensor_type, values in data.items():
+        if sensor_type == "time" or values is None:
+            continue
+        if not isinstance(values, list) or len(values) != len(times):
+            raise AirthingsError("Invalid samples response from Airthings")
+        columns[sensor_type] = values
+    samples = []
+    for index, value in enumerate(times):
+        timestamp = _parse_timestamp(value)
+        if timestamp is None:
+            raise AirthingsError("Invalid samples response from Airthings")
+        samples.append(
+            AirthingsSample(timestamp, {sensor_type: values[index] for sensor_type, values in columns.items()})
+        )
+    return samples
 
 
 class Airthings:
@@ -262,6 +308,50 @@ class Airthings:
         if accounts and inaccessible == len(accounts):
             raise AirthingsError("No accessible Airthings account")
         return res
+
+    def _find_account(self, serial_number):
+        for account_id in self._accounts:
+            if serial_number in self._devices[account_id]:
+                return account_id
+        return None
+
+    async def get_samples(
+        self, serial_number: str, start: datetime | None = None, end: datetime | None = None
+    ) -> AirthingsSampleHistory:
+        """Get the raw samples of a device, by default those of the last 24 hours."""
+        refreshed = self._cache_expired()
+        if refreshed:
+            await self._refresh_cache()
+        account_id = self._find_account(serial_number)
+        if account_id is None and not refreshed:
+            await self._refresh_cache()
+            account_id = self._find_account(serial_number)
+        if account_id is None:
+            raise AirthingsNotFoundError(f"Unknown device '{serial_number}'")
+
+        params = {"unit": "metric"}
+        if start is not None:
+            params["start"] = _format_timestamp(start)
+        if end is not None:
+            params["end"] = _format_timestamp(end)
+        samples = []
+        for _ in range(MAX_PAGES):
+            response = await self._request(
+                API_URL + f"accounts/{account_id}/devices/{serial_number}/samples?{urlencode(params)}"
+            )
+            json_data = await response.json()
+            if not isinstance(json_data, dict):
+                raise AirthingsError("Invalid samples response from Airthings")
+            samples += _parse_samples(json_data)
+            period = (_parse_timestamp(json_data.get("start")), _parse_timestamp(json_data.get("end")))
+            units = json_data.get("units")
+            if None in period or not isinstance(units, dict):
+                raise AirthingsError("Invalid samples response from Airthings")
+            if not json_data.get("cursor"):
+                return AirthingsSampleHistory(samples, units, *period)
+            # The period of the response is fixed, the default one moves with the current time.
+            params |= {"start": json_data["start"], "end": json_data["end"], "cursor": json_data["cursor"]}
+        raise AirthingsError(f"More than {MAX_PAGES} pages of samples from Airthings")
 
     def _update_rate_limit(self, headers):
         limit = _parse_int(headers.get("X-RateLimit-Limit"))

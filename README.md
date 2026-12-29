@@ -23,6 +23,8 @@ asyncio.run(main())
 
 `update_devices()` returns the devices on the account that have sensors, keyed by serial number, with the latest sensor values.
 
+`get_samples(serial_number, start, end)` returns the raw samples a device recorded over a period, oldest first, by default those of the last 24 hours.
+
 `rate_limit` holds the hourly request limit, the requests remaining and the reset time from the latest response that reported them. When the limit is exceeded, a request raises `AirthingsRateLimitError`, whose `retry_after` is the number of seconds to wait.
 
 Example usage in Home Assistant:
