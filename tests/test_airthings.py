@@ -22,6 +22,8 @@ from airthings import (
     AirthingsNotFoundError,
     AirthingsRateLimit,
     AirthingsRateLimitError,
+    AirthingsSample,
+    AirthingsSampleHistory,
     get_token,
 )
 
@@ -80,7 +82,36 @@ class FakeCloud:
         self.forbidden_sensors: set[str] = set()
         self.forbidden_devices: set[str] = set()
         self.page_size = 50
+        self.samples: dict[str, list[tuple[str, float | None]]] = {
+            "2930000001": [
+                ("2026-10-22T11:02:08Z", 20.4),
+                ("2026-10-22T11:07:08Z", None),
+                ("2026-10-22T11:12:08Z", 20.5),
+            ],
+        }
+        self.samples_page_size = 1000
+        self.forbidden_samples: set[str] = set()
         self.urls: list[str] = []
+
+    def samples_page(self, serial: str, query: dict[str, list[str]]) -> MockResponse:
+        if serial in self.forbidden_samples:
+            return MockResponse(status=403, reason="Forbidden")
+        first = int(query.get("cursor", ["0"])[0])
+        last = first + self.samples_page_size
+        entries = self.samples[serial]
+        return MockResponse(
+            json_data={
+                "data": {
+                    "time": [time for time, _ in entries[first:last]],
+                    "temp": [temp for _, temp in entries[first:last]],
+                    "co2": None,
+                },
+                "start": query.get("start", ["2026-10-21T11:15:00Z"])[0],
+                "end": query.get("end", ["2026-10-22T11:15:00Z"])[0],
+                "units": {"temp": "c"},
+                "cursor": str(last) if last < len(entries) else None,
+            }
+        )
 
     def result(self, serial: str) -> dict:
         return {
@@ -99,6 +130,9 @@ class FakeCloud:
             assert "_" in query
             return MockResponse(json_data={"accounts": [{"id": a} for a in self.accounts]})
         account_id = path[1]
+        if path[-1] == "samples":
+            assert query["unit"] == ["metric"]
+            return self.samples_page(path[3], query)
         serials = [s for s, d in self.devices.items() if d["account"] == account_id]
         if path[2] == "devices":
             assert "_" in query
@@ -842,6 +876,153 @@ def test_device_recorded_at(sample: dict, expected: datetime | None) -> None:
     device = AirthingsDevice.init_from_response({"serialNumber": "1"} | sample, "", {})
 
     assert device.recorded == expected
+
+
+PERIOD = {
+    "start": datetime(2026, 10, 21, 11, 15, tzinfo=UTC),
+    "end": datetime(2026, 10, 22, 11, 15, tzinfo=UTC),
+}
+SAMPLES_URL = API_URL + "accounts/acc1/devices/2930000001/samples"
+
+
+@pytest.mark.asyncio
+async def test_get_samples_returns_sample_history() -> None:
+    cloud = FakeCloud()
+    airthings, _ = make_airthings(cloud)
+
+    result = await airthings.get_samples("2930000001")
+
+    assert result == AirthingsSampleHistory(
+        samples=[
+            AirthingsSample(datetime(2026, 10, 22, 11, 2, 8, tzinfo=UTC), {"temp": 20.4}),
+            AirthingsSample(datetime(2026, 10, 22, 11, 7, 8, tzinfo=UTC), {"temp": None}),
+            AirthingsSample(datetime(2026, 10, 22, 11, 12, 8, tzinfo=UTC), {"temp": 20.5}),
+        ],
+        units={"temp": "c"},
+        **PERIOD,
+    )
+    assert cloud.urls[-1] == SAMPLES_URL + "?unit=metric"
+    assert cloud.count("/samples") == 1
+
+
+@pytest.mark.asyncio
+async def test_get_samples_sends_period_in_utc() -> None:
+    cloud = FakeCloud()
+    airthings, _ = make_airthings(cloud)
+
+    result = await airthings.get_samples(
+        "2930000001",
+        start=datetime(2026, 10, 22, 13, 0, 0, 500000, tzinfo=timezone(timedelta(hours=2))),
+        end=datetime(2026, 10, 22, 11, 10),
+    )
+
+    assert cloud.urls[-1] == SAMPLES_URL + "?unit=metric&start=2026-10-22T11%3A00%3A00Z&end=2026-10-22T11%3A10%3A00Z"
+    assert result.start == datetime(2026, 10, 22, 11, tzinfo=UTC)
+    assert result.end == datetime(2026, 10, 22, 11, 10, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_get_samples_follows_cursor_with_period_of_response() -> None:
+    cloud = FakeCloud()
+    cloud.samples_page_size = 2
+    airthings, _ = make_airthings(cloud)
+
+    result = await airthings.get_samples("2930000001")
+
+    assert [sample.sensors["temp"] for sample in result.samples] == [20.4, None, 20.5]
+    assert (result.start, result.end) == (PERIOD["start"], PERIOD["end"])
+    assert cloud.urls[-2:] == [
+        SAMPLES_URL + "?unit=metric",
+        SAMPLES_URL + "?unit=metric&start=2026-10-21T11%3A15%3A00Z&end=2026-10-22T11%3A15%3A00Z&cursor=2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_samples_returns_empty_history_for_period_without_samples() -> None:
+    cloud = FakeCloud()
+    cloud.samples["2930000001"] = []
+    airthings, _ = make_airthings(cloud)
+
+    assert await airthings.get_samples("2930000001") == AirthingsSampleHistory([], {"temp": "c"}, **PERIOD)
+
+
+@pytest.mark.asyncio
+async def test_get_samples_raises_when_pages_exceed_max_pages() -> None:
+    cloud = FakeCloud()
+    cloud.samples_page_size = 1
+    airthings, _ = make_airthings(cloud)
+
+    with patch("airthings.MAX_PAGES", 2), pytest.raises(AirthingsError, match="More than 2 pages"):
+        await airthings.get_samples("2930000001")
+
+    assert cloud.count("/samples") == 2
+
+
+@pytest.mark.asyncio
+async def test_get_samples_refreshes_cache_for_new_device(clock) -> None:
+    cloud = FakeCloud()
+    airthings, _ = make_airthings(cloud)
+    await airthings.update_devices()
+
+    add_device(cloud, "2950000002")
+    cloud.samples["2950000002"] = [("2026-10-22T11:12:08Z", 18.0)]
+    result = await airthings.get_samples("2950000002")
+
+    assert [sample.sensors for sample in result.samples] == [{"temp": 18.0}]
+    assert cloud.count("/devices?") == 2
+
+
+@pytest.mark.asyncio
+async def test_get_samples_raises_for_unknown_device(clock) -> None:
+    cloud = FakeCloud()
+    airthings, _ = make_airthings(cloud)
+
+    for refreshes in (1, 2):
+        with pytest.raises(AirthingsNotFoundError, match="Unknown device '2950000002'"):
+            await airthings.get_samples("2950000002")
+        assert cloud.count("/devices?") == refreshes
+
+    assert cloud.count("/samples") == 0
+
+
+@pytest.mark.asyncio
+async def test_get_samples_raises_when_device_is_not_registered_in_account() -> None:
+    cloud = FakeCloud()
+    cloud.forbidden_samples = {"2930000001"}
+    airthings, _ = make_airthings(cloud)
+
+    with pytest.raises(AirthingsNotFoundError):
+        await airthings.get_samples("2930000001")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"data": None},
+        {"data": {"temp": []}},
+        {"data": {"time": ["2026-10-22T11:12:08Z"], "temp": []}},
+        {"data": {"time": ["2026-10-22T11:12:08Z"], "temp": 20.5}},
+        {"data": {"time": ["yesterday"], "temp": [20.5]}},
+        {"start": None},
+        {"end": "tomorrow"},
+        {"units": None},
+    ],
+)
+async def test_get_samples_raises_on_malformed_samples(change: dict | None) -> None:
+    cloud = FakeCloud()
+    airthings, websession = make_airthings(cloud)
+
+    async def broken(url: str, headers: dict) -> MockResponse:
+        response = await cloud.get(url, headers)
+        if endpoint(url) == "samples":
+            response._json_data = response._json_data | change if change else []
+        return response
+
+    websession.get = AsyncMock(side_effect=broken)
+    with pytest.raises(AirthingsError, match="Invalid samples"):
+        await airthings.get_samples("2930000001")
 
 
 @pytest.mark.asyncio
